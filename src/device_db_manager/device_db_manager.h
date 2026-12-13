@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include "device_password.h"
+#include "session_routes.h"
 
 struct DeviceCredential {
   std::string device_id;
@@ -43,6 +45,8 @@ struct OnlineDeviceInfo {
   int64_t active_controlled_count = 0;
   std::vector<std::string> active_control_targets;
   std::vector<std::string> active_controlled_by;
+  nlohmann::json control_routes = nlohmann::json::array();
+  nlohmann::json controlled_by_routes = nlohmann::json::array();
   std::string client_version;
   std::string client_platform;
 };
@@ -70,6 +74,7 @@ struct RemoteControlSessionInfo {
   std::string host_id;
   std::vector<std::string> guest_ids;
   int64_t started_at = 0;
+  nlohmann::json guest_routes = nlohmann::json::object();
 };
 
 struct RetentionCleanupResult {
@@ -84,7 +89,9 @@ class DeviceDBManager {
  public:
   enum class OpenMode { ReadWrite, ReadOnly };
   explicit DeviceDBManager(const std::string& db_path,
-                           OpenMode mode = OpenMode::ReadWrite);
+                           OpenMode mode = OpenMode::ReadWrite,
+                           std::shared_ptr<SessionRoutes> routes =
+                               std::make_shared<SessionRoutes>());
   ~DeviceDBManager();
   // Only the dedicated reader worker sets this; writers keep their existing
   // transaction behavior. SQLite's progress handler bounds expensive reads.
@@ -103,6 +110,16 @@ class DeviceDBManager {
   int VerifyDevice(const std::string& device_id, const std::string& password);
   // Snapshot/compute/commit lets credential workers hash without holding the
   // SQLite mutex. The signaling worker rechecks identity before committing.
+  struct Invite {
+    std::string id, mode;
+    int64_t expires_at;
+    DevicePasswordRecord verifier;
+    int remaining_uses = -1;
+  };
+  bool StoreInvite(const std::string& device, const Invite& invite);
+  std::optional<Invite> ReadInvite(const std::string& device);
+  std::optional<int> UseInvite(const std::string& device, const Invite& invite);
+  bool RevokeInvite(const std::string& device, const std::string& id);
   std::optional<DevicePasswordRecord> ReadPassword(
       const std::string& device_id);
   bool CommitPassword(const std::string& device_id,
@@ -113,7 +130,9 @@ class DeviceDBManager {
                                   const DevicePasswordRecord& record,
                                   const std::string& login_public_key = "");
   // nullopt means unavailable/missing; an empty key is a legacy identity.
-  std::optional<std::string> ReadLoginPublicKey(const std::string& device_id);
+  // device_missing is true only when the lookup completed with no matching row.
+  std::optional<std::string> ReadLoginPublicKey(const std::string& device_id,
+                                                bool* device_missing = nullptr);
   // Call only after password verification; never replaces an existing binding.
   bool BindLoginPublicKey(const std::string& device_id,
                          const DevicePasswordRecord& verified,
@@ -132,6 +151,12 @@ class DeviceDBManager {
                               const std::string& client_version,
                               const std::string& client_platform);
   bool RecordRuntimeHeartbeat();
+  // Zero selects the environment default; nullopt means the read failed.
+  nlohmann::json ReadRuntimeOverrides();
+  bool WriteRuntimeOverrides(const nlohmann::json& overrides);
+  int64_t CountExpiredDevices(int retention_days);
+  std::optional<int> ReadConnectionLimit();
+  bool WriteConnectionLimit(int limit);
   // Calendar-day controller counts, available only through the admin API.
   nlohmann::json GetDailyControllerStats();
   // Deletes expired offline identities, presence and associations together.
@@ -157,9 +182,16 @@ class DeviceDBManager {
   bool DeleteRiskRule(const std::string& scope, const std::string& target);
   std::optional<int> PasswordRiskDelay(const std::string& source,
                                       const std::string& verified_controller);
+  // A fresh join requests a new generation. Recovery confirms the existing one.
   bool StartRemoteControlSession(const std::string& transmission_id,
                                  const std::string& host_id,
-                                 const std::string& guest_id);
+                                 const std::string& guest_id,
+                                 std::string* new_generation = nullptr);
+  std::string SessionRouteGeneration(const std::string& transmission_id,
+                                     const std::string& guest_id) const;
+  void UpdateSessionRoute(const std::string& transmission_id,
+                          const std::string& reporter, const std::string& peer,
+                          const std::string& generation, const std::string& route);
   bool EndRemoteControlSession(const std::string& transmission_id,
                                const std::string& host_id,
                                const std::string& guest_id);
@@ -212,6 +244,7 @@ class DeviceDBManager {
  private:
   std::chrono::steady_clock::time_point read_deadline_ = (std::chrono::steady_clock::time_point::max)();
   sqlite3* db_;
+  std::shared_ptr<SessionRoutes> session_routes_;
   int64_t activity_day_ = 0;
   mutable std::recursive_mutex db_mutex_;
 };

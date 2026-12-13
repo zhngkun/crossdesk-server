@@ -17,6 +17,11 @@ mkdir -p "$OUTPUT_DIR"
 
 # 切换到输出目录
 cd "$OUTPUT_DIR"
+OUTPUT_DIR="$(pwd)"
+# Git for Windows otherwise converts the OpenSSL subject into a drive path.
+if [[ -n "${MSYSTEM:-}" ]]; then
+    export MSYS2_ARG_CONV_EXCL="${MSYS2_ARG_CONV_EXCL:+$MSYS2_ARG_CONV_EXCL;}/C="
+fi
 
 # 文件名（使用完整路径）
 ROOT_KEY="$OUTPUT_DIR/api.crossdesk.cn_root.key"
@@ -35,7 +40,9 @@ echo "Generating root private key..."
 openssl genrsa -out "$ROOT_KEY" 4096
 
 echo "Generating self-signed root certificate..."
-openssl req -x509 -new -nodes -key "$ROOT_KEY" -sha256 -days 3650 -out "$ROOT_CERT" -subj "$SUBJ"
+openssl req -x509 -new -nodes -key "$ROOT_KEY" -sha256 -days 3650 -out "$ROOT_CERT" \
+  -subj "$SUBJ Root CA" -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign" -addext "subjectKeyIdentifier=hash"
 
 # 2. 生成服务器私钥
 echo "Generating server private key..."
@@ -62,13 +69,18 @@ OU = CrossDesk
 CN = $SERVER_IP
 
 [ req_ext ]
+basicConstraints = critical,CA:FALSE
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
 subjectAltName = IP:$SERVER_IP
 EOL
 
 # 5. 用根证书签发服务器证书（包含 SAN）
 echo "Signing server certificate with root certificate..."
 openssl x509 -req -in "$SERVER_CSR" -CA "$ROOT_CERT" -CAkey "$ROOT_KEY" -CAcreateserial \
-  -out "$SERVER_CERT" -days 3650 -sha256 -extfile "$SAN_CONF" -extensions req_ext
+  -out "$SERVER_CERT" -days 825 -sha256 -extfile "$SAN_CONF" -extensions req_ext
 
 # 6. 生成完整链证书并更新 bundle.crt（包含服务器证书和根证书）
 cat "$SERVER_CERT" "$ROOT_CERT" > "$FULLCHAIN_CERT"

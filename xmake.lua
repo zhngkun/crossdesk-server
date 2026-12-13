@@ -5,7 +5,7 @@ set_languages("c++17")
 
 add_rules("mode.release", "mode.debug")
 
-add_requires("asio 1.32.0", "nlohmann_json 3.11.3", "spdlog 1.14.1", "sqlite3 3.49.0", "websocketpp 0.8.2")
+add_requires("nlohmann_json 3.11.3", "spdlog 1.14.1", "sqlite3 3.49.0", "crossdesk-websocketpp 0.8.2")
 add_requires("openssl3 3.3.2", {system = false})
 
 add_defines("ASIO_STANDALONE", "ASIO_HAS_STD_TYPE_TRAITS",
@@ -14,14 +14,15 @@ add_defines("ASIO_STANDALONE", "ASIO_HAS_STD_TYPE_TRAITS",
     "ASIO_HAS_STD_SYSTEM_ERROR", "SIGNAL_LOGGER")
 
 if is_os("windows") then
-    add_defines("_WEBSOCKETPP_CPP11_INTERNAL_")
+    add_defines("_WEBSOCKETPP_CPP11_INTERNAL_", "NOMINMAX")
+    add_cxxflags("/utf-8", {tools = "cl"})
     add_links("ws2_32", "Bcrypt")
 elseif is_os("linux") then 
     add_links("pthread")
     set_config("cxxflags", "-fPIC")
 end
 
-add_packages("spdlog", "websocketpp", "openssl3", "sqlite3", "asio", "nlohmann_json")
+add_packages("spdlog", "crossdesk-websocketpp", "openssl3", "sqlite3", "nlohmann_json")
 
 includes("thirdparty")
 
@@ -83,7 +84,7 @@ target("presence")
 target("server")
     set_kind("object")
     add_deps("log", "common", "negotiation", "presence", "admin", "notification")
-    add_files("src/signal_server.cpp", "src/resource_monitor.cpp")
+    add_files("src/signal_server.cpp", "src/signal_admin_listener.cpp", "src/resource_monitor.cpp")
 
 target("crossdesk_server")
     set_kind("binary")

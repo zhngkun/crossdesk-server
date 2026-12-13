@@ -51,25 +51,17 @@ std::string NormalizeRemoteDeviceId(const std::string& device_id) {
   return device_id.rfind("C-", 0) == 0 ? device_id.substr(2) : device_id;
 }
 
-std::vector<std::string> SplitCommaSeparatedIds(const std::string& value) {
-  std::vector<std::string> result;
-  size_t start = 0;
-  while (start <= value.size()) {
-    size_t end = value.find(',', start);
-    std::string item =
-        value.substr(start, end == std::string::npos ? std::string::npos
-                                                     : end - start);
-    if (!item.empty()) {
-      result.push_back(item);
-    }
-    if (end == std::string::npos) {
-      break;
-    }
-    start = end + 1;
+std::vector<std::string> ReadPeerRoutes(const std::string& connections,
+                                       const SessionRoutes& routes,
+                                       nlohmann::json& peer_routes) {
+  std::set<std::string> peers;
+  for (const auto& row : nlohmann::json::parse(connections)) {
+    const auto& peer = row.at(0).get_ref<const std::string&>();
+    peers.insert(peer);
+    peer_routes.push_back({{"peer_id", peer},
+                           {"route", routes.Get(row.at(1), row.at(2), row.at(3))}});
   }
-  std::sort(result.begin(), result.end());
-  result.erase(std::unique(result.begin(), result.end()), result.end());
-  return result;
+  return {peers.begin(), peers.end()};
 }
 
 std::string DevicePresenceKindClause(const std::string& kind) {
@@ -172,13 +164,13 @@ bool ColumnExists(sqlite3* db, const std::string& table,
 }
 
 void EnsureIntegerColumn(sqlite3* db, const std::string& table,
-                         const std::string& column) {
+                         const std::string& column, const char* constraint = "") {
   if (ColumnExists(db, table, column)) {
     return;
   }
 
   std::string sql = "ALTER TABLE " + table + " ADD COLUMN " + column +
-                    " INTEGER NOT NULL DEFAULT 0;";
+                    " INTEGER NOT NULL DEFAULT 0 " + constraint + ";";
   char* err_msg = nullptr;
   if (sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &err_msg) != SQLITE_OK) {
     std::string error = SqliteExecError(db, err_msg);
@@ -225,8 +217,9 @@ constexpr int64_t kRemoteControlRecoveryWindowSeconds = 120;
 
 }  // namespace
 
-DeviceDBManager::DeviceDBManager(const std::string& db_path, OpenMode mode)
-    : db_(nullptr) {
+DeviceDBManager::DeviceDBManager(const std::string& db_path, OpenMode mode,
+                                 std::shared_ptr<SessionRoutes> routes)
+    : db_(nullptr), session_routes_(std::move(routes)) {
   try {
     std::filesystem::path path(db_path);
     if (mode == OpenMode::ReadWrite && !path.parent_path().empty()) {
@@ -368,6 +361,21 @@ void DeviceDBManager::InitDB() {
 
   EnsureTextColumn(db_, "devices", "login_public_key");
   ExecuteSchemaStatement(db_,
+      "CREATE TABLE IF NOT EXISTS device_invites("
+      "device_id TEXT PRIMARY KEY, id TEXT NOT NULL, mode TEXT NOT NULL,"
+      "expires_at INTEGER NOT NULL, salt TEXT NOT NULL, hash TEXT NOT NULL);"
+      "CREATE TRIGGER IF NOT EXISTS delete_device_invite AFTER DELETE ON devices "
+      "BEGIN DELETE FROM device_invites WHERE device_id=OLD.device_id; END;"
+      "DELETE FROM device_invites WHERE expires_at<=unixepoch();",
+      "initialize temporary device passwords");
+  EnsureIntegerColumn(db_, "device_invites", "remaining_uses",
+                      "CHECK(remaining_uses BETWEEN 0 AND 9999)");
+  ExecuteSchemaStatement(db_,
+      "CREATE TRIGGER IF NOT EXISTS exhaust_device_invite AFTER UPDATE OF remaining_uses "
+      "ON device_invites WHEN NEW.mode='once' AND NEW.remaining_uses=0 "
+      "BEGIN DELETE FROM device_invites WHERE device_id=NEW.device_id AND id=NEW.id; END;",
+      "expire consumed device invitations");
+  ExecuteSchemaStatement(db_,
       "BEGIN IMMEDIATE;"
       // Old device rules refer to password targets, not authenticated sources.
       // Carry forward only IP rules; never reinterpret an old target ban.
@@ -506,6 +514,22 @@ void DeviceDBManager::InitDB() {
   EnsureTextColumn(db_, "remote_control_sessions", "normalized_guest_id");
   EnsureTextColumn(db_, "remote_control_sessions", "normalized_host_id");
   EnsureIntegerColumn(db_, "remote_control_sessions", "activity_confirmed");
+  EnsureTextColumn(db_, "remote_control_sessions", "route_generation");
+  // Databases opened by the relay-metering prototype may still have active triggers.
+  ExecuteSchemaStatement(db_,
+      "DROP TRIGGER IF EXISTS relay_usage_join;"
+      "DROP TRIGGER IF EXISTS relay_usage_end;"
+      "DROP TRIGGER IF EXISTS relay_usage_settled;"
+      "DROP TRIGGER IF EXISTS relay_usage_archive;",
+      "disable obsolete relay usage triggers");
+  ExecuteSchemaStatement(db_, "DROP VIEW IF EXISTS remote_control_routes;",
+                         "remove obsolete route view");
+  for (const std::string column : {"host_route", "guest_route"}) {
+    if (ColumnExists(db_, "remote_control_sessions", column)) {
+      ExecuteSchemaStatement(db_, "ALTER TABLE remote_control_sessions DROP COLUMN " + column,
+                             "remove stored " + column);
+    }
+  }
   InitDailyControllerActivity();
   ExecuteSchemaStatement(
       db_,
@@ -551,6 +575,10 @@ void DeviceDBManager::InitDB() {
                              error);
   }
 
+  EnsureTextColumn(db_, "server_runtime", "settings_overrides");
+  EnsureIntegerColumn(db_, "server_runtime", "max_connections",
+                      "CHECK(typeof(max_connections)='integer' AND max_connections BETWEEN 0 AND 65536)");
+
   if (sqlite3_exec(db_, sql_server_runtime_init, nullptr, nullptr,
                    &err_msg) != SQLITE_OK) {
     std::string error = SqliteExecError(db_, err_msg);
@@ -577,6 +605,20 @@ void DeviceDBManager::InitDB() {
                                error);
     }
   } else {
+    // Restore which peers may report. Their observations start empty.
+    const char* sql = "SELECT transmission_id, guest_id, host_id, route_generation "
+                      "FROM remote_control_sessions WHERE route_generation <> '';";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+      throw std::runtime_error(sqlite3_errmsg(db_));
+    }
+    std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement(stmt, sqlite3_finalize);
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+      session_routes_->Begin(ColumnText(stmt, 0), ColumnText(stmt, 1),
+                             ColumnText(stmt, 2), ColumnText(stmt, 3));
+    }
+    if (rc != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(db_));
     LOG_INFO("Recovering persisted remote control sessions from last {}s",
              now - stale_cutoff);
   }
@@ -798,15 +840,19 @@ std::optional<DevicePasswordRecord> DeviceDBManager::ReadPassword(
 }
 
 std::optional<std::string> DeviceDBManager::ReadLoginPublicKey(
-    const std::string& device_id) {
+    const std::string& device_id, bool* device_missing) {
+  if (device_missing) *device_missing = false;
   std::lock_guard<std::recursive_mutex> lock(db_mutex_);
   sqlite3_stmt* stmt = nullptr;
   if (!db_ || sqlite3_prepare_v2(db_,
       "SELECT login_public_key FROM devices WHERE device_id=?;",
       -1, &stmt, nullptr) != SQLITE_OK) return std::nullopt;
-  sqlite3_bind_text(stmt, 1, device_id.c_str(), -1, SQLITE_TRANSIENT);
   std::optional<std::string> key;
-  if (sqlite3_step(stmt) == SQLITE_ROW) key = ColumnText(stmt, 0);
+  if (sqlite3_bind_text(stmt, 1, device_id.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK) {
+    const int status = sqlite3_step(stmt);
+    if (status == SQLITE_ROW) key = ColumnText(stmt, 0);
+    if (device_missing) *device_missing = status == SQLITE_DONE;
+  }
   sqlite3_finalize(stmt);
   return key;
 }
@@ -929,6 +975,32 @@ int64_t DeviceDBManager::GetRuntimeLastSeen() {
   return last_seen_at;
 }
 
+std::optional<int> DeviceDBManager::ReadConnectionLimit() {
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, "SELECT max_connections FROM server_runtime WHERE id=1",
+                         -1, &stmt, nullptr) != SQLITE_OK) return std::nullopt;
+  std::optional<int> result;
+  if (sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_type(stmt, 0) == SQLITE_INTEGER) {
+    const auto value = sqlite3_column_int64(stmt, 0);
+    if (value >= 0 && value <= 65536) result = static_cast<int>(value);
+  }
+  sqlite3_finalize(stmt);
+  return result;
+}
+
+bool DeviceDBManager::WriteConnectionLimit(int limit) {
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  if (limit < 0 || limit > 65536) return false;
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, "UPDATE server_runtime SET max_connections=? WHERE id=1",
+                         -1, &stmt, nullptr) != SQLITE_OK) return false;
+  sqlite3_bind_int(stmt, 1, limit);
+  const bool ok = sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db_) == 1;
+  sqlite3_finalize(stmt);
+  return ok;
+}
+
 bool DeviceDBManager::RecordRuntimeHeartbeat() {
   std::lock_guard<std::recursive_mutex> lock(db_mutex_);
   if (db_ == nullptr) {
@@ -952,6 +1024,77 @@ bool DeviceDBManager::RecordRuntimeHeartbeat() {
   return true;
 }
 
+namespace {
+// Expire the base identity and its clone together, only after both have
+// been offline for the full retention period. Sessions survive short
+// restarts and must protect their identities even before they reconnect.
+const std::string kExpiredDeviceCandidates =
+    "WITH expired AS ("
+    "SELECT CASE WHEN substr(p.device_id,1,2) = 'C-' "
+    "THEN substr(p.device_id,3) ELSE p.device_id END AS device_id, "
+    "p.updated_at AS expired_at FROM device_presence p "
+    "WHERE p.online = 0 AND p.updated_at < ?1 "
+    "UNION ALL "
+    "SELECT CASE WHEN substr(d.device_id,1,2) = 'C-' "
+    "THEN substr(d.device_id,3) ELSE d.device_id END, "
+    "d.retention_started_at FROM devices d "
+    "WHERE d.retention_started_at < ?1 AND NOT EXISTS "
+    "(SELECT 1 FROM device_presence p WHERE p.device_id = d.device_id)) "
+    "SELECT e.device_id FROM expired e "
+    "WHERE NOT EXISTS (SELECT 1 FROM device_presence live "
+    "WHERE live.device_id IN (e.device_id, 'C-' || e.device_id) "
+    "AND (live.online != 0 OR live.updated_at >= ?1)) "
+    // An old clone alone cannot prove the age of a base credential whose
+    // own presence was removed by an older server or a history cleanup.
+    "AND NOT EXISTS (SELECT 1 FROM devices d "
+    "WHERE d.device_id IN (e.device_id, 'C-' || e.device_id) "
+    "AND d.retention_started_at >= ?1 AND NOT EXISTS "
+    "(SELECT 1 FROM device_presence p WHERE p.device_id = d.device_id)) "
+    "AND NOT EXISTS (SELECT 1 FROM remote_control_sessions s "
+    "WHERE s.normalized_host_id = e.device_id "
+    "OR s.normalized_guest_id = e.device_id) "
+    "GROUP BY e.device_id";
+}  // namespace
+
+int64_t DeviceDBManager::CountExpiredDevices(int retention_days) {
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  sqlite3_stmt* stmt = nullptr;
+  const auto query = "SELECT COUNT(*) FROM (" + kExpiredDeviceCandidates + ")";
+  if (sqlite3_prepare_v2(db_, query.c_str(), -1, &stmt, nullptr) != SQLITE_OK)
+    throw std::runtime_error("Cannot preview offline device retention");
+  sqlite3_bind_int64(stmt, 1, NowSeconds() - int64_t{retention_days} * 86400);
+  const auto rc = sqlite3_step(stmt);
+  const auto count = sqlite3_column_int64(stmt, 0);
+  sqlite3_finalize(stmt);
+  if (rc != SQLITE_ROW) throw std::runtime_error("Cannot preview offline device retention");
+  return count;
+}
+
+nlohmann::json DeviceDBManager::ReadRuntimeOverrides() {
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, "SELECT settings_overrides FROM server_runtime WHERE id=1",
+                         -1, &stmt, nullptr) != SQLITE_OK)
+    throw std::runtime_error("Cannot read runtime settings");
+  const auto rc = sqlite3_step(stmt);
+  const auto raw = ColumnText(stmt, 0);
+  sqlite3_finalize(stmt);
+  if (rc != SQLITE_ROW) throw std::runtime_error("Missing runtime settings");
+  return raw.empty() ? nlohmann::json::object() : nlohmann::json::parse(raw);
+}
+
+bool DeviceDBManager::WriteRuntimeOverrides(const nlohmann::json& overrides) {
+  const auto raw = overrides.dump();
+  std::lock_guard<std::recursive_mutex> lock(db_mutex_);
+  sqlite3_stmt* stmt = nullptr;
+  if (sqlite3_prepare_v2(db_, "UPDATE server_runtime SET settings_overrides=? WHERE id=1",
+                         -1, &stmt, nullptr) != SQLITE_OK) return false;
+  const bool ok = sqlite3_bind_text(stmt, 1, raw.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+                  sqlite3_step(stmt) == SQLITE_DONE && sqlite3_changes(db_) == 1;
+  sqlite3_finalize(stmt);
+  return ok;
+}
+
 RetentionCleanupResult DeviceDBManager::CleanupExpiredDevices(
     int retention_days, size_t batch_size) {
   if (retention_days < 1 || retention_days > 3650 ||
@@ -963,36 +1106,9 @@ RetentionCleanupResult DeviceDBManager::CleanupExpiredDevices(
   ExecuteSchemaStatement(db_, "BEGIN IMMEDIATE;", "begin device cleanup");
   sqlite3_stmt* stmt = nullptr;
   try {
-    // Expire the base identity and its clone together, only after both have
-    // been offline for the full retention period. Sessions survive short
-    // restarts and must protect their identities even before they reconnect.
-    const char* candidates =
-        "WITH expired AS ("
-        "SELECT CASE WHEN substr(p.device_id,1,2) = 'C-' "
-        "THEN substr(p.device_id,3) ELSE p.device_id END AS device_id, "
-        "p.updated_at AS expired_at FROM device_presence p "
-        "WHERE p.online = 0 AND p.updated_at < ?1 "
-        "UNION ALL "
-        "SELECT CASE WHEN substr(d.device_id,1,2) = 'C-' "
-        "THEN substr(d.device_id,3) ELSE d.device_id END, "
-        "d.retention_started_at FROM devices d "
-        "WHERE d.retention_started_at < ?1 AND NOT EXISTS "
-        "(SELECT 1 FROM device_presence p WHERE p.device_id = d.device_id)) "
-        "SELECT e.device_id FROM expired e "
-        "WHERE NOT EXISTS (SELECT 1 FROM device_presence live "
-        "WHERE live.device_id IN (e.device_id, 'C-' || e.device_id) "
-        "AND (live.online != 0 OR live.updated_at >= ?1)) "
-        // An old clone alone cannot prove the age of a base credential whose
-        // own presence was removed by an older server or a history cleanup.
-        "AND NOT EXISTS (SELECT 1 FROM devices d "
-        "WHERE d.device_id IN (e.device_id, 'C-' || e.device_id) "
-        "AND d.retention_started_at >= ?1 AND NOT EXISTS "
-        "(SELECT 1 FROM device_presence p WHERE p.device_id = d.device_id)) "
-        "AND NOT EXISTS (SELECT 1 FROM remote_control_sessions s "
-        "WHERE s.normalized_host_id = e.device_id "
-        "OR s.normalized_guest_id = e.device_id) "
-        "GROUP BY e.device_id ORDER BY MIN(e.expired_at), e.device_id LIMIT ?2;";
-    if (sqlite3_prepare_v2(db_, candidates, -1, &stmt, nullptr) != SQLITE_OK)
+    const auto candidates = kExpiredDeviceCandidates +
+        " ORDER BY MIN(e.expired_at), e.device_id LIMIT ?2";
+    if (sqlite3_prepare_v2(db_, candidates.c_str(), -1, &stmt, nullptr) != SQLITE_OK)
       throw std::runtime_error(sqlite3_errmsg(db_));
     sqlite3_bind_int64(stmt, 1, cutoff);
     sqlite3_bind_int64(stmt, 2, static_cast<sqlite3_int64>(batch_size));
@@ -1157,7 +1273,8 @@ bool DeviceDBManager::UpdateDeviceClientInfo(
 
 bool DeviceDBManager::StartRemoteControlSession(
     const std::string& transmission_id, const std::string& host_id,
-    const std::string& guest_id) {
+    const std::string& guest_id, std::string* new_generation) {
+  if (new_generation) new_generation->clear();
   std::lock_guard<std::recursive_mutex> lock(db_mutex_);
   if (db_ == nullptr) {
     LOG_ERROR("Database is not initialized in StartRemoteControlSession.");
@@ -1167,6 +1284,10 @@ bool DeviceDBManager::StartRemoteControlSession(
       host_id == guest_id) {
     return false;
   }
+
+  // A password-authorized rejoin has already replaced the socket binding.
+  // Invalidate its previous generation even if the new transaction fails.
+  if (new_generation) session_routes_->End(transmission_id, guest_id);
 
   char* err_msg = nullptr;
   if (sqlite3_exec(db_, "BEGIN TRANSACTION;", nullptr, nullptr, &err_msg) !=
@@ -1210,9 +1331,13 @@ bool DeviceDBManager::StartRemoteControlSession(
   const char* sql =
       "INSERT INTO remote_control_sessions "
       "(transmission_id, guest_id, host_id, normalized_guest_id, "
-      "normalized_host_id, started_at, activity_confirmed) "
-      "VALUES (?, ?, ?, ?, ?, CAST(strftime('%s','now') AS INTEGER), 1) "
-      "ON CONFLICT(transmission_id, guest_id) DO UPDATE SET activity_confirmed=1;";
+      "normalized_host_id, started_at, activity_confirmed, route_generation) "
+      "VALUES (?, ?, ?, ?, ?, CAST(strftime('%s','now') AS INTEGER), 1, "
+      "CASE WHEN ?6 THEN lower(hex(randomblob(16))) ELSE '' END) "
+      "ON CONFLICT(transmission_id, guest_id) DO UPDATE SET activity_confirmed=1, "
+      "route_generation=CASE WHEN ?6 THEN excluded.route_generation "
+      "ELSE remote_control_sessions.route_generation END "
+      "RETURNING host_id, route_generation;";
   sqlite3_stmt* stmt = nullptr;
   if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) {
     rollback();
@@ -1225,7 +1350,15 @@ bool DeviceDBManager::StartRemoteControlSession(
                     SQLITE_TRANSIENT);
   sqlite3_bind_text(stmt, 5, normalized_host_id.c_str(), -1,
                     SQLITE_TRANSIENT);
-  bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
+  sqlite3_bind_int(stmt, 6, new_generation != nullptr);
+  bool ok = sqlite3_step(stmt) == SQLITE_ROW;
+  std::string saved_host;
+  std::string generation;
+  if (ok && new_generation) {
+    saved_host = ColumnText(stmt, 0);
+    generation = ColumnText(stmt, 1);
+  }
+  ok = ok && sqlite3_step(stmt) == SQLITE_DONE;
   sqlite3_finalize(stmt);
   if (!ok) {
     rollback();
@@ -1247,7 +1380,22 @@ bool DeviceDBManager::StartRemoteControlSession(
     rollback();
     return false;
   }
+  if (new_generation) {
+    session_routes_->Begin(transmission_id, guest_id, saved_host, generation);
+    *new_generation = std::move(generation);
+  }
   return true;
+}
+
+std::string DeviceDBManager::SessionRouteGeneration(
+    const std::string& transmission_id, const std::string& guest_id) const {
+  return session_routes_->Generation(transmission_id, guest_id);
+}
+
+void DeviceDBManager::UpdateSessionRoute(
+    const std::string& transmission_id, const std::string& reporter,
+    const std::string& peer, const std::string& generation, const std::string& route) {
+  session_routes_->Report(transmission_id, reporter, peer, generation, route);
 }
 
 bool DeviceDBManager::EndRemoteControlSession(
@@ -1277,6 +1425,7 @@ bool DeviceDBManager::EndRemoteControlSession(
   sqlite3_bind_text(stmt, 2, guest_id.c_str(), -1, SQLITE_TRANSIENT);
   const bool ok = sqlite3_step(stmt) == SQLITE_DONE;
   sqlite3_finalize(stmt);
+  if (ok) session_routes_->End(transmission_id, guest_id);
   return ok;
 }
 
@@ -1388,8 +1537,8 @@ DeviceDBManager::ListRemoteControlSessions(size_t limit, size_t offset,
 
   std::string sql =
       "SELECT transmission_id, host_id, MIN(started_at), "
-      "GROUP_CONCAT(guest_id) "
-      "FROM remote_control_sessions ";
+      "json_group_object(guest_id, CASE WHEN activity_confirmed = 1 "
+      "THEN route_generation ELSE '' END) FROM remote_control_sessions ";
   if (!search.empty()) {
     sql +=
         "WHERE transmission_id LIKE ? ESCAPE '\\' "
@@ -1425,7 +1574,11 @@ DeviceDBManager::ListRemoteControlSessions(size_t limit, size_t offset,
     info.transmission_id = ColumnText(stmt, 0);
     info.host_id = ColumnText(stmt, 1);
     info.started_at = sqlite3_column_int64(stmt, 2);
-    info.guest_ids = SplitCommaSeparatedIds(ColumnText(stmt, 3));
+    const auto guests = nlohmann::json::parse(ColumnText(stmt, 3));
+    for (const auto& [guest, generation] : guests.items()) {
+      info.guest_ids.push_back(guest);
+      info.guest_routes[guest] = session_routes_->Get(info.transmission_id, guest, generation);
+    }
     result.push_back(info);
   }
   sqlite3_finalize(stmt);
@@ -1725,16 +1878,18 @@ std::vector<OnlineDeviceInfo> DeviceDBManager::ListDevicePresence(
       "SELECT COUNT(*) FROM remote_control_sessions "
       "WHERE normalized_host_id = device_presence.device_id), 0) "
       "AS active_controlled_count, "
-      "COALESCE(("
-      "SELECT GROUP_CONCAT(DISTINCT normalized_host_id) "
+      "(SELECT json_group_array(json_array(peer_id, transmission_id, guest_id, generation)) "
+      "FROM (SELECT normalized_host_id AS peer_id, transmission_id, guest_id, "
+      "CASE WHEN activity_confirmed = 1 THEN route_generation ELSE '' END AS generation "
       "FROM remote_control_sessions "
-      "WHERE normalized_guest_id = device_presence.device_id), '') "
-      "AS active_control_targets, "
-      "COALESCE(("
-      "SELECT GROUP_CONCAT(DISTINCT normalized_guest_id) "
+      "WHERE normalized_guest_id = device_presence.device_id "
+      "ORDER BY peer_id, transmission_id, guest_id)) AS active_control_targets, "
+      "(SELECT json_group_array(json_array(peer_id, transmission_id, guest_id, generation)) "
+      "FROM (SELECT normalized_guest_id AS peer_id, transmission_id, guest_id, "
+      "CASE WHEN activity_confirmed = 1 THEN route_generation ELSE '' END AS generation "
       "FROM remote_control_sessions "
-      "WHERE normalized_host_id = device_presence.device_id), '') "
-      "AS active_controlled_by, "
+      "WHERE normalized_host_id = device_presence.device_id "
+      "ORDER BY peer_id, transmission_id, guest_id)) AS active_controlled_by, "
       "client_version, client_platform "
       "FROM device_presence "
       "WHERE " +
@@ -1772,8 +1927,10 @@ std::vector<OnlineDeviceInfo> DeviceDBManager::ListDevicePresence(
     info.current_controlled_seconds = sqlite3_column_int64(stmt, 6);
     info.active_control_count = sqlite3_column_int64(stmt, 7);
     info.active_controlled_count = sqlite3_column_int64(stmt, 8);
-    info.active_control_targets = SplitCommaSeparatedIds(ColumnText(stmt, 9));
-    info.active_controlled_by = SplitCommaSeparatedIds(ColumnText(stmt, 10));
+    info.active_control_targets =
+        ReadPeerRoutes(ColumnText(stmt, 9), *session_routes_, info.control_routes);
+    info.active_controlled_by =
+        ReadPeerRoutes(ColumnText(stmt, 10), *session_routes_, info.controlled_by_routes);
     info.client_version = ColumnText(stmt, 11);
     info.client_platform = ColumnText(stmt, 12);
     result.push_back(info);
